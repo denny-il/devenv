@@ -81,7 +81,7 @@ see [Host-only stacks](commands.md#host-only-stacks).
 | `name`             | Start of the stack names: a lowercase letter or digit, then those, `-`, `_`.     |
 | `compose`          | Optional Compose configuration; omitted for host-only stacks.                    |
 | `compose.files`    | Compose files of every mode, relative to the root.                               |
-| `compose.dev`      | Overlays added for the dev stack: `up`, `status` and `down`.                     |
+| `compose.dev`      | Overlays added for the dev stack: `up`, `status`, and stopping it.               |
 | `compose.test`     | Overlays added for `test`.                                                       |
 | `compose.init`     | Services that do a job and exit. Each runs to its end once the others are ready. |
 | `compose.env`      | Variables for the Compose files (`${POSTGRES_USER}`).                            |
@@ -104,6 +104,8 @@ environment, or `compose.env`, has it.
 ## Apps and ports
 
 - An app without `ports` has one port named `http`.
+- App and port names cannot contain a dot, because a port is named
+  `<app>.<port>`.
 - An app declares every port it listens on. The launcher reserves a free one
   for each and hands them to the app's `env` function, which maps them to the
   variables the app reads.
@@ -178,6 +180,7 @@ runs, and nothing waits for it.
 - A port that accepts connections before the app can answer (a proxy in
   front of a server that is still building, say) is better checked with a
   `path`.
+- Write a `path` percent-encoded, as in `/a%20b`.
 - A watcher's later rebuilds are not checked: readiness is about the start.
 
 ## The context

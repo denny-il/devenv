@@ -53,7 +53,7 @@ export interface AppConfig {
 export interface ComposeConfig {
   /** The Compose files of every mode, relative to the project root. */
   files: string[];
-  /** Added for `up` and `start`. */
+  /** Added for the dev stack, by `up` and `status`, and by `down` and `reset` to stop it. */
   dev?: string[];
   /** Added for `test`. */
   test?: string[];
@@ -150,6 +150,20 @@ export function defineConfig(config: Config): Config {
 export function usesCompose(config: Config): boolean {
   const compose = config.compose;
   return !!(compose && (compose.files.length || compose.dev?.length || compose.test?.length));
+}
+
+/**
+ * Refuses app and port names that `port()` and `url()` could not tell apart.
+ * Asked by the commands that need the ports, not on loading: `down` and
+ * `reset` must work on a stack whatever its config says now.
+ */
+export function checkPortNames(apps: Config["apps"] = {}): void {
+  for (const [app, { ports = defaultPorts }] of Object.entries(apps))
+    for (const [what, name] of [["App", app], ...Object.keys(ports).map((port) => ["Port", port])])
+      if (name!.includes("."))
+        throw new Error(
+          `${what} name \`${name}\` in \`apps\` must not contain a dot: \`<app>.<port>\` names a port`,
+        );
 }
 
 export const defaultPorts: Record<string, PortOptions> = { http: {} };

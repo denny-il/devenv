@@ -60,10 +60,10 @@ test("nothing is taken from elsewhere outside a linked worktree", async () => {
   const plain = resolve(home, "plain");
   mkdirSync(plain);
   expect(await findEnvFile(plain)).toBeUndefined();
-  // The main checkout itself, where no .env means there is none.
-  rmSync(resolve(main, ".env"));
-  expect(await findEnvFile(main)).toBeUndefined();
-  expect(await findEnvFile(worktree)).toBeUndefined();
+  // A directory of the main checkout itself, where no .env means there is
+  // none, though one above it has one. The same place in the worktree too.
+  expect(await findEnvFile(resolve(main, "apps"))).toBeUndefined();
+  expect(await findEnvFile(resolve(worktree, "apps"))).toBeUndefined();
 });
 
 test("a config is refused unless it names stacks as Compose and their state files take", async () => {

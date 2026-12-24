@@ -26,6 +26,9 @@ returns; `devenv start` runs the apps in the foreground.
   (migrations, seeds), then returns. Run it once in a new checkout, and again
   after pulling or changing migrations, services or `setup`, after
   `devenv down`, and after a reboot. It is safe to run while the apps run.
+  If it fails on a stack that was up, the stack stays up. It removes the
+  containers and anonymous volumes of services that were deleted or renamed in
+  the Compose files, so keep data worth having in named volumes.
 - **Run the apps with `devenv start`.** It runs every app until one stops,
   and refuses with "The stack is not up: run `devenv up` first" when the
   stack is not up. It does not return, so run it in the background and read
@@ -78,8 +81,8 @@ returns; `devenv start` runs the apps in the foreground.
   it, or build its origin from `tailnet` by hand.
 - **State lives in `~/.local/state/devenv`**, outside the checkout, and holds
   the services' credentials: do not print or copy it; ask `status` or `run`.
-  In a sandbox the launcher needs write access there, and the Docker socket
-  only for Compose stacks. On "Cannot write … allow writing there", ask the
+  In a sandbox the launcher needs write access there, `ps`, and the Docker
+  socket only for Compose stacks. On "Cannot write … allow writing there", ask the
   user to allow that directory; pointing the state elsewhere starts a second
   stack that nothing else knows about.
 - **Run `devenv prune` only when asked to.** It deletes the data of stacks

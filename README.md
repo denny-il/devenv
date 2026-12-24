@@ -8,7 +8,8 @@ Every checkout gets a stack of its own, so several worktrees of a project run
 side by side. Nothing listens beyond this machine.
 
 Linux and macOS, Node 22.18 or newer. Stacks with Compose services also need
-Docker Compose 2.24.4 or newer.
+Docker Compose 2.24.4 or newer. Minimal Linux images such as Alpine also need
+the `procps` package, because the launcher cannot use BusyBox's `ps`.
 
 ## Install
 
@@ -71,7 +72,9 @@ npx skills add ./node_modules/@denny-il/devenv
 | `devenv tailnet serve`              | Serves the given local ports to the tailnet until stopped, without any project. |
 
 The stack has two parts with lifetimes of their own. `up` prepares it: the
-services, which keep running under Docker until `down`, and `setup`. `start`
+services, which keep running under Docker until `down`, and `setup`. When a
+service was deleted or renamed in the Compose files, `up` also removes its old
+container and anonymous volumes. Named volumes are kept. `start`
 runs the apps in the foreground, and they stop with it, by Ctrl-C, a signal,
 or `devenv stop`. To restart the apps after a change they do not pick up on
 their own, run `devenv stop`, then `devenv start`. Run `devenv up` again first
@@ -172,7 +175,8 @@ A config with only `compose.test` files keeps `start`, `up`, `status`, `list`
 and `down` independent of Docker. `test`, `reset` and orphan pruning still
 need Docker to manage its test stacks. Removing the test files does not
 block host apps: saved cleanup metadata is kept until `reset`, so abandoned
-test resources can still be removed later. Compose variables are refreshed
+test resources can still be removed later, even when the config has changed to
+another Docker context. Compose variables are refreshed
 on each host-only startup; they freeze when dev Compose services can create
 volumes.
 
@@ -186,6 +190,7 @@ import { defineConfig } from "@denny-il/devenv";
 
 export default defineConfig({
   // Names the Compose projects: `shop-local-<worktree>`, `shop-test-<worktree>-<run>`.
+  // Run `reset` before changing it, because a new name starts an empty stack.
   name: "shop",
 
   compose: {
@@ -205,7 +210,8 @@ export default defineConfig({
     serve: { storage: [9000] },
   },
 
-  // Started by `start` in this order, without waiting for one another.
+  // Started by `start` in this order, without waiting for one another. App and
+  // port names cannot contain a dot.
   apps: {
     api: {
       command: "pnpm --filter api dev",
@@ -344,15 +350,22 @@ happens when a worktree is deleted without `devenv reset`: its containers and
 volumes stay in Docker with nothing left to manage them.
 
 `devenv prune` lists the orphans and, after a yes, removes them with their
-data and built images. A checkout that was moved, or sits on a disk that is not mounted, looks
-the same as a deleted one, so read the list before agreeing. Without a
-terminal it removes nothing unless given `--yes`.
+data and built images. It stops any `start` that still runs for one of them.
+If one cannot be removed, `prune` reports it and goes on with the rest. A
+checkout that was moved, or sits on a disk that is not mounted, looks the same
+as a deleted one, so read the list before agreeing. Without a terminal it
+removes nothing unless given `--yes`.
 
 ## Under a sandbox
 
 An agent that runs commands in a sandbox needs writing to
 `~/.local/state/devenv`, plus the Docker socket for Compose stacks. Without
 the second, a command stops before starting anything and names the directory.
+
+It should also be allowed to run `ps`. Without it, `run`, `status` and `up` go
+by what a `start` has recorded and warn that it is unverified. `start` refuses,
+and so does any command that would have to stop a recorded `start`, because it
+could signal the wrong process.
 
 ## Working on this package
 
