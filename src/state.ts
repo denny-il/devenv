@@ -16,6 +16,8 @@ export interface State {
   devHostOnly?: true;
   /** `compose.env` as the stack's volumes were created with. */
   composeEnv: Record<string, string>;
+  /** Other Docker connections where interrupted tests may have left resources. */
+  testDockerConnections?: Record<string, string>[];
   services: Services;
   apps: Record<string, { ports: Record<string, number> }>;
   /** The tailnet name the stack's URLs are under, while served over Tailscale. */
@@ -36,6 +38,8 @@ export interface Launcher {
   started: string;
   /** The `info` lines it prints, as its own environment made them. */
   info?: Record<string, string>;
+  /** The service ports it serves to the tailnet, as it found them published. */
+  served?: Services;
 }
 
 /**
@@ -66,6 +70,10 @@ export function statePath(project: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStrings(value: unknown): value is Record<string, string> {
+  return isRecord(value) && Object.values(value).every((item) => typeof item === "string");
 }
 
 /** The ports of a table in a state file; anything else in it is dropped. */
@@ -104,11 +112,13 @@ export function parseState(content: string, project: string): State {
   if (!project.endsWith(`-local-${checkoutIdentity(value.root)}`))
     throw new Error("it names another checkout than its stack's");
 
-  const composeEnv: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value.composeEnv)) {
-    if (typeof item !== "string") throw new Error("`composeEnv` is damaged");
-    composeEnv[key] = item;
-  }
+  const { composeEnv, testDockerConnections } = value;
+  if (!isStrings(composeEnv)) throw new Error("`composeEnv` is damaged");
+  if (
+    testDockerConnections !== undefined &&
+    !(Array.isArray(testDockerConnections) && testDockerConnections.every(isStrings))
+  )
+    throw new Error("`testDockerConnections` is damaged");
   return {
     version: 1,
     root: value.root,
@@ -116,6 +126,7 @@ export function parseState(content: string, project: string): State {
     ...(value.hostOnly === true ? { hostOnly: true as const } : {}),
     ...(value.devHostOnly === true ? { devHostOnly: true as const } : {}),
     composeEnv,
+    ...(testDockerConnections ? { testDockerConnections } : {}),
     services: portTable(value.services),
     apps: portTable(value.apps),
     ...(typeof value.tailnet === "string" ? { tailnet: value.tailnet } : {}),
@@ -128,9 +139,9 @@ export function parseState(content: string, project: string): State {
           launcher: {
             pid: value.launcher.pid as number,
             started: value.launcher.started,
-            ...(isRecord(value.launcher.info) &&
-            Object.values(value.launcher.info).every((item) => typeof item === "string")
-              ? { info: value.launcher.info as Record<string, string> }
+            ...(isStrings(value.launcher.info) ? { info: value.launcher.info } : {}),
+            ...(isRecord(value.launcher.served)
+              ? { served: portTable(value.launcher.served) }
               : {}),
           },
         }
@@ -159,14 +170,12 @@ export async function readState(project: string): Promise<State | null> {
   }
 }
 
-export async function writeState(state: State): Promise<void> {
-  const path = statePath(state.project);
-  const temporaryPath = `${path}.${process.pid}.tmp`;
+/** Has `write` make or replace `path`, a file next to the states. */
+async function writeBesideStates(path: string, write: () => Promise<void>): Promise<void> {
   try {
     // The states hold the services' credentials.
     await mkdir(stacksDirectory(), { recursive: true, mode: 0o700 });
-    await writeFile(temporaryPath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    await rename(temporaryPath, path);
+    await write();
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     if (code !== "EACCES" && code !== "EPERM" && code !== "EROFS") throw error;
@@ -178,19 +187,72 @@ export async function writeState(state: State): Promise<void> {
   }
 }
 
+export async function writeState(state: State): Promise<void> {
+  const path = statePath(state.project);
+  const temporaryPath = `${path}.${process.pid}.tmp`;
+  await writeBesideStates(path, async () => {
+    await writeFile(temporaryPath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    await rename(temporaryPath, path);
+  });
+}
+
+/** That process `pid`, started at `started`, is recording itself as a launcher. */
+interface StartClaim {
+  pid: number;
+  started: string;
+  remove(): Promise<void>;
+}
+
 /**
- * Writes `state` for any command but `start`: with the launcher and the
- * tailnet name as the file has them now, whatever `state` says of them. They
- * are a `start`'s to record and to remove, and one may have begun or stopped
- * since the command read the state.
+ * Makes this process's claim on recording itself as the launcher of
+ * `project`. All of it is in the file's name, so none is ever seen half
+ * written; `others` are the claims other processes have there.
+ */
+export async function claimStart(
+  project: string,
+  { pid, started }: Pick<Launcher, "pid" | "started">,
+): Promise<{ others(): Promise<StartClaim[]>; remove(): Promise<void> }> {
+  const own = `${project}.${pid}.${encodeURIComponent(started)}.start`;
+  const remove = (name: string) => rm(resolve(stacksDirectory(), name), { force: true });
+  const path = resolve(stacksDirectory(), own);
+  await writeBesideStates(path, () => writeFile(path, "", { mode: 0o600 }));
+  return {
+    async others() {
+      return (await readdir(stacksDirectory())).flatMap((name) => {
+        // No stack's name has a dot in it.
+        const [stack, holder, since, kind] = name.split(".");
+        return stack === project && kind === "start" && name !== own
+          ? [
+              {
+                pid: Number(holder),
+                started: decodeURIComponent(since!),
+                remove: () => remove(name),
+              },
+            ]
+          : [];
+      });
+    },
+    remove: () => remove(own),
+  };
+}
+
+/**
+ * Preserve changes that `start` or `test` recorded while `up` or `down` waited
+ * on Docker. Only those commands know when their launchers or connections change.
  */
 export async function writeStateKeepingRun(state: State): Promise<void> {
-  const { launcher: _launcher, tailnet: _tailnet, ...rest } = state;
-  const { launcher, tailnet } = (await readState(state.project)) ?? {};
+  const {
+    launcher: _launcher,
+    tailnet: _tailnet,
+    testDockerConnections: _testDockerConnections,
+    ...rest
+  } = state;
+  const { launcher, tailnet, testDockerConnections } = (await readState(state.project)) ?? {};
   await writeState({
     ...rest,
     ...(tailnet ? { tailnet } : {}),
     ...(launcher ? { launcher } : {}),
+    ...(testDockerConnections ? { testDockerConnections } : {}),
   });
 }
 

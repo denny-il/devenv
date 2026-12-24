@@ -1,4 +1,5 @@
 import { delimiter, resolve } from "node:path";
+import type { Services } from "./compose.ts";
 import {
   type ComposeConfig,
   type Config,
@@ -116,6 +117,19 @@ export function servedPorts(config: Config, context: Context): ListedPort[] {
   );
 }
 
+/** The published ports of `services` that `compose.serve` names. */
+export function servedServices(config: Config, services: Services): Services {
+  return Object.fromEntries(
+    Object.entries(config.compose?.serve ?? {}).map(([name, targets]) => {
+      const published = Object.entries(services[name]?.ports ?? {});
+      return [
+        name,
+        { ports: Object.fromEntries(published.filter(([port]) => targets.includes(Number(port)))) },
+      ];
+    }),
+  );
+}
+
 /** Every port of the stack that has a URL: the apps', then the services'. */
 export function listedPorts(config: Config, context: Context): ListedPort[] {
   return [...listedAppPorts(config, context), ...servedPorts(config, context)];
@@ -128,7 +142,8 @@ export function listedPorts(config: Config, context: Context): ListedPort[] {
 export function appPorts(app: string, ports: Record<string, number>): Record<string, number> {
   return new Proxy(ports, {
     get(target, name, receiver) {
-      if (typeof name === "string" && !(name in target))
+      // `JSON.stringify` asks everything it is given for a `toJSON`.
+      if (typeof name === "string" && name !== "toJSON" && !(name in target))
         throw new Error(
           `\`${app}\` has no port \`${name}\`; it has: ${Object.keys(target).join(", ")}`,
         );

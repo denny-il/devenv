@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import type { Config, Context } from "./config.ts";
 import { appPorts, createEnvironment, listedPorts } from "./context.ts";
 import type { AppReservations } from "./ports.ts";
@@ -20,11 +21,9 @@ function describeExit({ code, signal }: Exit): string {
 }
 
 /**
- * Runs the apps of the stack `context` describes, on the ports held for them,
- * until one stops, serving the stack's URLs to the tailnet meanwhile if they
- * are under its name. The apps start one after another without waiting for
- * each other; `onReady` is called once every app with a readiness check
- * answers.
+ * Runs the apps on their reserved ports until one exits, and serves the
+ * stack over Tailscale when requested. Apps start in order without waiting
+ * for one another. Once all configured probes pass, `onReady` prints the URLs.
  */
 export async function runApps(
   config: Config,
@@ -122,6 +121,7 @@ export async function runApps(
         stdio: "inherit",
         detached: true,
       });
+      const spawned = new Promise<void>((resolveSpawned) => child.once("spawn", resolveSpawned));
       const probe = probes.get(name);
       children.push({
         name,
@@ -144,6 +144,9 @@ export async function runApps(
             stop();
           }),
       });
+      // A program that is missing shows only now, and must not be reported
+      // as started.
+      await Promise.race([spawned, children.at(-1)!.closed]);
       if (probe)
         waits.push(
           waitUntilReady(probe, controller.signal).then((result) => {
@@ -167,6 +170,8 @@ export async function runApps(
       if (unchecked.length)
         console.log(`Started, without a readiness check: ${unchecked.join(", ")}`);
       await onReady();
+      // Without an app to wait for, keep serving until a signal or a serve failure.
+      if (serving && !children.length && !stopping) await once(controller.signal, "abort");
     }
   } catch (error) {
     if (!interrupted) failure ??= error;

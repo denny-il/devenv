@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { afterAll, expect, test } from "vitest";
+import { afterAll, expect, test, vi } from "vitest";
+import { recordedDockerClients } from "../src/compose.ts";
 import { checkoutIdentity } from "../src/names.ts";
 import { orphans } from "../src/stacks.ts";
 import {
@@ -33,7 +34,8 @@ const parse = (value: unknown, project = written.project) =>
 
 test("a written state is read back", () => {
   expect(parse(written)).toEqual(written);
-  const stopped = { ...written, tailnet: "m.ts.net", stopped: true };
+  const testDockerConnections = [{ DOCKER_CONTEXT: "remote" }];
+  const stopped = { ...written, tailnet: "m.ts.net", stopped: true, testDockerConnections };
   expect(parse(stopped)).toEqual(stopped);
 });
 
@@ -86,6 +88,23 @@ test("every stack's state is kept in one place outside the checkouts", async () 
   await removeState(other.project);
   expect(await readState(other.project)).toBeNull();
   expect(await listStates()).toEqual([written]);
+});
+
+test("Docker can be asked about a stack from a directory that was deleted", () => {
+  const cwd = vi.spyOn(process, "cwd").mockImplementation(() => {
+    throw new Error("ENOENT: uv_cwd");
+  });
+  const composeEnv = { DOCKER_CONFIG: "docker" };
+  try {
+    const testDockerConnections = [{ DOCKER_CONTEXT: "remote", PATH: "/from-config" }];
+    const [dev, tests] = recordedDockerClients({ ...written, composeEnv, testDockerConnections });
+    expect(dev.root).toBe(stateHome());
+    expect(dev.env.DOCKER_CONFIG).toBe("/project/docker");
+    expect(tests?.env.DOCKER_CONTEXT).toBe("remote");
+    expect(tests?.env.PATH).toBe(process.env.PATH);
+  } finally {
+    cwd.mockRestore();
+  }
 });
 
 test("a stack is an orphan once its checkout is gone", () => {

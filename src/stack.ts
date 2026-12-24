@@ -1,4 +1,4 @@
-import { setTimeout as sleep } from "node:timers/promises";
+import { isatty } from "node:tty";
 import { isDeepStrictEqual } from "node:util";
 import { runApps } from "./apps.ts";
 import {
@@ -6,19 +6,26 @@ import {
   type Services,
   compose,
   ensureDocker,
+  findDeletedServices,
+  oncePerConnection,
+  publishedServices,
+  recordedDockerClients,
+  rememberTestConnection,
+  removeDeletedServices,
   removeProject,
-  removeVolumesOf,
   startServices,
-  takeDown,
+  stopServices,
 } from "./compose.ts";
-import { type Config, type Context, usesCompose } from "./config.ts";
+import { type Config, type Context, checkPortNames, usesCompose } from "./config.ts";
 import {
   createContext,
   createEnvironment,
   listedPorts,
   servedPorts,
+  servedServices,
   stringValues,
 } from "./context.ts";
+import { runningLauncher, stopLauncher, whileClaimingStart, withoutEndedRun } from "./launcher.ts";
 import { testProjectPrefix } from "./names.ts";
 import { reserveAppPorts } from "./ports.ts";
 import {
@@ -26,9 +33,10 @@ import {
   exited,
   onStopSignal,
   processStart,
+  reapGroup,
   run,
+  signalGroup,
   spawnCommand,
-  stopGrace,
 } from "./process.ts";
 import type { Project } from "./project.ts";
 import {
@@ -42,7 +50,7 @@ import {
   writeStateKeepingRun,
 } from "./state.ts";
 import { tailnetHost } from "./tailnet.ts";
-import { removeAbandonedTestStacks } from "./testing.ts";
+import { removeAbandonedTestStacks, testDocker } from "./testing.ts";
 
 function devTarget(
   { root, config, name }: Project,
@@ -63,10 +71,11 @@ function composeEnvOf(project: Project, state: State | null): Record<string, str
 }
 
 /** Starts the worktree's services, with the variables their volumes know. */
-async function startStack(project: Project, earlier: State | null) {
+async function startStack(project: Project, signal: AbortSignal) {
+  const earlier = await readState(project.name);
   const hostOnly = !usesCompose(project.config);
   const composeEnv = composeEnvOf(project, earlier);
-  const target = devTarget(project, composeEnv);
+  const target = { ...devTarget(project, composeEnv), signal };
   const devHostOnly = !target.files.length;
   if (earlier && hasServices(earlier) && devHostOnly)
     throw new Error(
@@ -80,37 +89,68 @@ async function startStack(project: Project, earlier: State | null) {
       : devHostOnly
         ? { devHostOnly: true as const }
         : {};
-  if (target.files.length) await ensureDocker(project.root);
+  const deleted = target.files.length ? await findDeletedServices(target) : [];
   if (!isDeepStrictEqual(composeEnv, stringValues(project.config.compose?.env)))
     console.warn(
       "`compose.env` differs from what this stack was created with, which stays in use. Run `devenv reset` to start over with the new values.",
     );
   // Before anything creates a volume: a first start that fails halfway must
   // not forget what its volumes were created with. Written on later starts
-  // too, unchanged, so one that cannot save its state starts nothing.
+  // too, so one that cannot save its state starts nothing: unchanged, as a
+  // stack that was up still is, for `run` and a running `start`.
   // Read again: the checks before may have taken a while, and a `start` that
   // began meanwhile has recorded itself, and other ports for the apps if the
   // ones it found were taken.
+  const current = await readState(project.name);
   const {
     hostOnly: _previousMode,
     devHostOnly: _previousDevMode,
     ...previous
-  } = (await readState(project.name)) ?? {};
-  await writeState({
-    version: 1,
+  } = current ?? {
+    version: 1 as const,
     root: project.root,
     project: project.name,
     services: {},
     apps: {},
-    stopped: true,
-    ...previous,
-    composeEnv,
-    ...mode,
-  });
-  const services = target.files.length
-    ? await startServices(target, project.config.compose?.init ?? [])
-    : {};
+    stopped: true as const,
+  };
+  const next: State = { ...previous, composeEnv, ...mode };
+  // Without services the variables are read anew, and may name another Docker
+  // than the one killed test runs have left their stacks on.
+  await writeState(
+    current && !current.hostOnly ? rememberTestConnection(next, current.composeEnv) : next,
+  );
+  if (!target.files.length) return { composeEnv, services: {}, ...mode };
+  let services: Services;
+  try {
+    await removeDeletedServices(target, deleted);
+    services = await startServices(target, project.config.compose?.init ?? []);
+  } catch (error) {
+    await recordServicesLeft(project, target);
+    throw error;
+  }
+  await stopOutdatedServing(project, services);
   return { composeEnv, services, ...mode };
+}
+
+/**
+ * Records what an `up` that failed left of the services of a stack that was
+ * up, and still is: some may have been recreated, on other ports, before one
+ * failed. Reports a failure of its own only as a warning, beside the one
+ * that led here.
+ */
+async function recordServicesLeft(project: Project, target: ComposeTarget): Promise<void> {
+  try {
+    if ((await readState(project.name))?.stopped) return;
+    // Asked even when the `up` was interrupted.
+    const { signal: _signal, ...uninterrupted } = target;
+    const services = await publishedServices(uninterrupted);
+    await stopOutdatedServing(project, services);
+    const state = await readState(project.name);
+    if (state) await writeStateKeepingRun({ ...state, services });
+  } catch (error) {
+    console.warn(`The services' ports were not recorded: ${(error as Error).message}`);
+  }
 }
 
 /**
@@ -130,79 +170,55 @@ function printStack(config: Config, context: Context, info?: Record<string, stri
  * `start` needs before it runs the apps.
  */
 export async function up(project: Project): Promise<void> {
-  const earlier = await readState(project.name);
-  const started = await startStack(project, earlier);
-  await stopOutdatedServing(project, earlier, started.services);
-  // Starting the services may have taken a while: a `start` may have begun
-  // meanwhile, on other ports if the ones it found were taken.
-  const assigned = (await readState(project.name))?.apps ?? {};
-  const reservations = await reserveAppPorts(project.config.apps ?? {}, assigned);
-  await reservations.releaseAll();
-  // Ports the stack already has stay, free or not: a `start` running in
-  // another terminal is what holds them, and its URLs must not change
-  // under it.
-  const apps: State["apps"] = {};
-  for (const [app, { ports }] of Object.entries(reservations.apps)) {
-    const held = assigned[app]?.ports ?? {};
-    apps[app] = {
-      ports: Object.fromEntries(
-        Object.entries(ports).map(([name, port]) => [name, held[name] ?? port]),
-      ),
-    };
-  }
-  const state: State = {
-    version: 1,
-    root: project.root,
-    project: project.name,
-    ...started,
-    apps,
-  };
-  // Recorded as up before setup runs, so a failed step can be run again by
-  // hand with `devenv run`.
-  await writeStateKeepingRun(state);
-  // Local URLs, whether or not a `start --tailscale` is serving the stack:
-  // setup reaches the services and apps on this machine, and runs the same
-  // either way.
-  const context = createContext(state, project.config.compose?.serve);
-  // Here, where the services are known, rather than at the next `start`.
-  servedPorts(project.config, context);
-  const environment = createEnvironment(project.config, context);
-  // A stop reaches each step's process group, and waits for it to end, as
-  // it did under `start`: a migration must not go on after `up` is gone.
+  checkPortNames(project.config.apps);
+  // A stop reaches the process group of each step, the services' and setup's,
+  // and waits for it to end: a migration must not go on after `up` is gone.
   const controller = new AbortController();
   let interrupted: NodeJS.Signals | undefined;
+  let stage = "Startup";
   const release = onStopSignal((signal) => {
     interrupted ??= signal;
     controller.abort();
   });
   try {
+    const started = await startStack(project, controller.signal);
+    // Read now: starting the services may have taken a while, and a `start`
+    // may have begun meanwhile, on other ports if the ones it found were
+    // taken.
+    const current = await readState(project.name);
+    const launcher = current && (await withoutEndedRun(current)).state.launcher;
+    const reservations = await reserveAppPorts(project.config.apps ?? {}, current?.apps, {
+      running: !!launcher,
+    });
+    await reservations.releaseAll();
+    const state: State = {
+      version: 1,
+      root: project.root,
+      project: project.name,
+      ...started,
+      apps: reservations.apps,
+    };
+    // Recorded as up before setup runs, so a failed step can be run again by
+    // hand with `devenv run`.
+    await writeStateKeepingRun(state);
+    // Local URLs, whether or not a `start --tailscale` is serving the stack:
+    // setup reaches the services and apps on this machine, and runs the same
+    // either way.
+    const context = createContext(state, project.config.compose?.serve);
+    // Here, where the services are known, rather than at the next `start`.
+    servedPorts(project.config, context);
+    const environment = createEnvironment(project.config, context);
+    stage = "Setup";
     for (const command of project.config.setup ?? [])
       await run(command, { cwd: project.root, env: environment, signal: controller.signal });
+    controller.signal.throwIfAborted();
   } catch (error) {
-    if (interrupted) throw new Error(`Setup stopped (${interrupted})`, { cause: error });
+    if (interrupted) throw new Error(`${stage} stopped (${interrupted})`, { cause: error });
     throw error;
   } finally {
     release();
   }
   console.log(`State: ${statePath(project.name)}`);
-}
-
-/** The `devenv start` running the apps of the stack in `state`, if one is. */
-async function runningLauncher(state: State | null): Promise<Launcher | undefined> {
-  const launcher = state?.launcher;
-  if (!launcher) return undefined;
-  return (await processStart(launcher.pid)) === launcher.started ? launcher : undefined;
-}
-
-/**
- * `state` without what a `start` that has ended left in it: one killed
- * outright could not remove its launcher and the tailnet name its URLs were
- * under, which nothing serves any more.
- */
-async function withoutEndedRun(state: State): Promise<State> {
-  if (!state.launcher || (await runningLauncher(state))) return state;
-  const { launcher: _launcher, tailnet: _tailnet, ...rest } = state;
-  return rest;
 }
 
 /**
@@ -212,25 +228,29 @@ async function withoutEndedRun(state: State): Promise<State> {
  * whatever Docker publishes there next, and its apps were told the old
  * origin. Starting the apps again serves the new port.
  */
-async function stopOutdatedServing(
-  project: Project,
-  earlier: State | null,
-  services: Services,
-): Promise<void> {
-  const moved = Object.entries(project.config.compose?.serve ?? {}).flatMap(([name, targets]) =>
-    targets.flatMap((target) => {
-      const before = earlier?.services[name]?.ports[target];
+async function stopOutdatedServing(project: Project, services: Services): Promise<void> {
+  const state = await readState(project.name);
+  if (!state?.tailnet || !state.launcher) return;
+  // What it serves, not what the config names since. One of an older version
+  // has not recorded that, and began with the services still recorded.
+  const moved = Object.entries(
+    state.launcher.served ?? servedServices(project.config, state.services),
+  ).flatMap(([name, { ports }]) =>
+    Object.entries(ports).flatMap(([target, before]) => {
       const now = services[name]?.ports[target];
-      return before === undefined || before === now
+      return before === now
         ? []
         : [`${name} port ${target} (${before}, now ${now ?? "not published"})`];
     }),
   );
   if (!moved.length) return;
-  // That `start` uses the services recorded when it began, which until this
-  // `up` records its own are the earlier ones.
-  const state = await readState(project.name);
-  const launcher = state?.tailnet ? await runningLauncher(state) : undefined;
+  // Only now, as most often nothing has moved and `ps` need not be asked.
+  const launcher = await runningLauncher(state).catch((error: Error) => {
+    throw new Error(
+      `Docker no longer publishes ${moved.join(", ")} on the port that \`devenv start --tailscale\` (pid ${state.launcher?.pid}) was serving to the tailnet, and it could not be stopped. ${error.message}`,
+      { cause: error },
+    );
+  });
   if (!launcher) return;
   console.warn(
     `Docker no longer publishes ${moved.join(", ")} on the port the running \`devenv start --tailscale\` serves to the tailnet, so that is stopped. Run it again once \`up\` is done.`,
@@ -261,6 +281,7 @@ function refuseNotUp(state: State | null): asserts state is State {
  */
 export async function start(project: Project, options: { tailscale: boolean }): Promise<void> {
   const { config } = project;
+  checkPortNames(config.apps);
   const earlier = await readState(project.name);
   // Before anything else, and again just before the launcher is recorded.
   await refuseSecondLauncher(earlier);
@@ -271,29 +292,44 @@ export async function start(project: Project, options: { tailscale: boolean }): 
   // tailnet over HTTPS under this machine's name there, which then names
   // every one of their URLs.
   const tailnet = options.tailscale ? await tailnetHost() : undefined;
-  // For `stop`, `status` and a second `start`.
-  const launched = await processStart(process.pid);
-  const launcher = launched ? { pid: process.pid, started: launched } : undefined;
+  // For `stop`, `status` and a second `start`, which could not find this one
+  // without it.
+  const started = await processStart(process.pid);
+  if (!started) throw new Error("`ps` does not list this process, so nothing could stop it later");
+  const launcher: Launcher = { pid: process.pid, started };
   let served = false;
   let recorded = false;
   try {
-    const reservations = await reserveAppPorts(config.apps ?? {}, earlier.apps);
-    try {
+    // The ports are reserved under the claim too: a second `start` trying
+    // them would send this one to others.
+    const { state, reservations } = await whileClaimingStart(project.name, launcher, async () => {
       // The checks before may have taken a while: a `start`, `up` or `down`
       // may have run meanwhile.
       const current = await readState(project.name);
       await refuseSecondLauncher(current);
       refuseNotUp(current);
-      const { tailnet: _tailnet, launcher: _launcher, ...rest } = current;
-      const state: State = {
-        ...rest,
-        apps: reservations.apps,
-        ...(tailnet ? { tailnet } : {}),
-        ...(launcher ? { launcher } : {}),
-      };
-      await writeState(state);
-      recorded = true;
-      served = !!tailnet;
+      const held = await reserveAppPorts(config.apps ?? {}, current.apps);
+      try {
+        const { tailnet: _tailnet, launcher: _launcher, ...rest } = current;
+        const registered: State = {
+          ...rest,
+          apps: held.apps,
+          ...(tailnet ? { tailnet } : {}),
+          launcher: {
+            ...launcher,
+            ...(tailnet ? { served: servedServices(config, current.services) } : {}),
+          },
+        };
+        await writeState(registered);
+        recorded = true;
+        served = !!tailnet;
+        return { state: registered, reservations: held };
+      } catch (error) {
+        await held.releaseAll();
+        throw error;
+      }
+    });
+    try {
       const context = createContext(state, config.compose?.serve);
       await runApps(config, context, reservations, async () => {
         // Recorded for `status`, which shows what this run printed: `info`
@@ -323,32 +359,6 @@ export async function start(project: Project, options: { tailscale: boolean }): 
 }
 
 /**
- * Stops the `devenv start` running the stack, as Ctrl-C at its terminal
- * would, and waits until it has ended, which it does once its apps have.
- */
-async function stopLauncher({ pid, started }: Launcher): Promise<void> {
-  console.log(`Stopping \`devenv start\` (pid ${pid})`);
-  try {
-    process.kill(pid, "SIGINT");
-  } catch (error) {
-    // It ended since it was found.
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
-    throw error;
-  }
-  // It kills what is left of its apps once the grace period is over.
-  const patience = stopGrace + 5_000;
-  const deadline = Date.now() + patience;
-  while ((await processStart(pid)) === started) {
-    if (Date.now() > deadline)
-      throw new Error(
-        `\`devenv start\` (pid ${pid}) is still running ${patience / 1000} seconds after it was asked to stop`,
-      );
-    await sleep(100);
-  }
-  console.log(`Stopped \`devenv start\` (pid ${pid})`);
-}
-
-/**
  * `devenv stop`: stops the `devenv start` running this worktree's stack, if
  * one is. Nothing to stop is no failure: `stop; start` restarts the apps
  * whatever ran before.
@@ -371,12 +381,12 @@ export async function status(project: Project): Promise<void> {
   const recorded = await readState(project.name);
   const target = devTarget(project, composeEnvOf(project, recorded));
   if (target.files.length) {
-    await ensureDocker(project.root);
+    await ensureDocker(target);
     await compose(target, ["ps"]);
   }
   // After Compose has answered, which may take a while: a `start` may have
   // ended meanwhile.
-  const state = recorded && (await withoutEndedRun(recorded));
+  const { state = null, unverified = false } = recorded ? await withoutEndedRun(recorded) : {};
   if (state && hasServices(state) && !target.files.length)
     console.log(
       "This stack still has Compose state; run `devenv reset` to switch to host-only apps.",
@@ -387,10 +397,18 @@ export async function status(project: Project): Promise<void> {
   }
   console.log(`State: ${statePath(project.name)}`);
   const { launcher } = state;
-  if (launcher) console.log(`\`devenv start\` is running the apps (pid ${launcher.pid}).`);
+  const apps = Object.keys(project.config.apps ?? {}).length > 0;
+  if (launcher) {
+    const task = apps ? "running the apps" : "serving the stack to the tailnet";
+    console.log(
+      unverified
+        ? `\`devenv start\` was recorded ${task} (pid ${launcher.pid}, unverified).`
+        : `\`devenv start\` is ${task} (pid ${launcher.pid}).`,
+    );
+  }
   if (state.stopped) console.log("The stack is stopped.");
   else {
-    if (!launcher && Object.keys(project.config.apps ?? {}).length)
+    if (!launcher && apps)
       console.log("No `devenv start` is running; the apps answer here while one runs them:");
     // What the running `start` printed, which `info` evaluated in this
     // environment may not match. One not ready yet, or of an older version,
@@ -427,25 +445,27 @@ export async function down(project: Project, removeVolumes: boolean): Promise<vo
   if (damaged && !docker) {
     // Its mode is unknown: do not silently abandon an old Compose stack.
     try {
-      await ensureDocker(project.root);
+      await ensureDocker(target);
       docker = true;
     } catch (error) {
       console.warn(
         `The unreadable state cannot identify this stack's mode. Docker cleanup for project ${project.name} was skipped: ${(error as Error).message} Containers and volumes may remain; remove that project's Docker resources manually.`,
       );
     }
-  } else if (docker) await ensureDocker(project.root);
+  } else if (docker) await ensureDocker(target);
   if (docker) {
-    if (target.files.length) await takeDown(target, { keepVolumes: !removeVolumes });
-    else await removeProject(project.name, { keepVolumes: !removeVolumes });
+    await stopServices(target);
+    await removeProject(target, { keepVolumes: !removeVolumes });
   }
   if (removeVolumes) {
     if (docker) {
-      await removeVolumesOf(project.root, project.name);
-      await removeAbandonedTestStacks(
-        project.root,
-        testProjectPrefix(project.config.name, project.root),
-      );
+      // Killed test runs may have left theirs on any Docker recorded, and
+      // before there was a state on the one `test` runs on now.
+      const prefix = testProjectPrefix(project.config.name, project.root);
+      const clean = oncePerConnection((client) => removeAbandonedTestStacks(client, prefix));
+      for (const client of state ? recordedDockerClients(state, project.root) : [target])
+        await clean(client);
+      await clean(testDocker(project));
     }
     await removeState(project.name);
     return;
@@ -459,20 +479,31 @@ export async function down(project: Project, removeVolumes: boolean): Promise<vo
 export async function runCommand(project: Project, command: string[]): Promise<void> {
   const recorded = await readState(project.name);
   if (!recorded || recorded.stopped) throw new Error("Run `devenv up` first");
-  const state = await withoutEndedRun(recorded);
+  const { state } = await withoutEndedRun(recorded);
+  // At a terminal the command stays in this process's group, to read from it
+  // and get what its keys send. Elsewhere it leads a group of its own, so a
+  // signal to this process reaches all the command runs, once.
+  const terminal = [0, 1, 2].some((descriptor) => isatty(descriptor));
   const child = spawnCommand(command, {
     cwd: project.root,
     env: createEnvironment(project.config, createContext(state, project.config.compose?.serve)),
     stdio: "inherit",
+    detached: !terminal,
   });
   // The command decides how it stops. What a terminal's keys send, Ctrl-C
   // and Ctrl-\, has reached it already; any other signal came to this
   // process alone.
+  let interrupted = false;
   const release = onStopSignal((signal) => {
-    if (signal !== "SIGINT" && signal !== "SIGQUIT") child.kill(signal);
+    interrupted = true;
+    if (!terminal) signalGroup(child.pid, signal);
+    else if (signal !== "SIGINT" && signal !== "SIGQUIT") child.kill(signal);
   });
   try {
     process.exitCode = exitStatus(await exited(child));
+    // What a shell runs in the background ignores SIGINT, and is part of what
+    // was asked to stop. Without a stop it is the command's to leave running.
+    if (interrupted && !terminal) await reapGroup(child.pid);
   } finally {
     release();
   }
