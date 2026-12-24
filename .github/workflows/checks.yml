@@ -1,0 +1,31 @@
+name: Checks
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node:
+          - 22.18.0 # The oldest version `engines` allows
+          - 26.12.1 # The version `devEngines` pins
+    steps:
+      - uses: actions/checkout@v7
+      # The Publish workflow explains why this version is pinned.
+      - uses: pnpm/setup@v3.1.2
+        with:
+          runtime: node@${{ matrix.node }}
+          require-lockfile: true
+      # pnpm could otherwise run the scripts with the version in `devEngines`.
+      - name: Check the Node version that scripts use
+        run: test "$(pnpm exec node -v)" = "v${{ matrix.node }}"
+      - run: pnpm run check
+      - run: pnpm run build
+      - run: pnpm test
