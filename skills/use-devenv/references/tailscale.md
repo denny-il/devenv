@@ -18,6 +18,8 @@ same port number as locally. The apps and Docker keep listening on
 - A served port does not show in `tailscale serve status`, which lists only
   entries set in the background. `devenv status` lists the origins; to see
   that one answers, request it.
+- `start --tailscale` also works for a stack without apps. It serves the
+  service ports until it is stopped.
 - When `up` recreates a served service while `start --tailscale` runs,
   Docker publishes it on another port. `up` then stops that `start` with a
   warning naming the port, since its tailnet entry forwards to the old one

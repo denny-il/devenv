@@ -21,6 +21,11 @@ export function readyProbe(app: string, config: AppConfig, context: Context): Pr
   const { port, path, timeout = defaultReadyTimeout } = ready === true ? {} : ready;
   if (path !== undefined && !path.startsWith("/"))
     throw new Error(`\`${app}\`'s \`ready.path\` must start with \`/\``);
+  // What `request` refuses, which would otherwise show once the apps run.
+  if (path !== undefined && /[^\u0021-\u00ff]/.test(path))
+    throw new Error(
+      `\`${app}\`'s \`ready.path\` must be percent-encoded, as in a URL: ${JSON.stringify(path)}`,
+    );
   if (!(timeout > 0)) throw new Error(`\`${app}\`'s \`ready.timeout\` must be a positive number`);
   const names = Object.keys(config.ports ?? defaultPorts);
   if (port === undefined && names.length !== 1)

@@ -1,126 +1,32 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, expect, test, vi } from "vitest";
+import { processStart } from "../src/process.ts";
+import { claimStart } from "../src/state.ts";
+import {
+  base,
+  busyBoxPs,
+  configure,
+  devenv,
+  hookDocker,
+  json,
+  launch,
+  listen,
+  logged,
+  pids,
+  publishing,
+  replacePs,
+  root,
+  running,
+  state,
+} from "./harness.ts";
 
-// The launcher from source, against a stand-in for Docker that has nothing
-// to start: what is under test is how it runs, reports and stops the apps.
-const cli = resolve(import.meta.dirname, "../src/cli.ts");
-const docker = `#!/bin/sh
-case "$*" in
-  "info --format "*) echo 28.0.0;;
-  "compose version --short") echo 2.39.0;;
-esac
-exit 0
-`;
-
-let base: string;
-const started: ChildProcess[] = [];
-const pids: number[] = [];
-
-beforeEach(async () => {
-  base = await mkdtemp(join(tmpdir(), "devenv-start-"));
-  await writeFile(join(base, "docker"), docker, { mode: 0o755 });
-});
-
-afterEach(async () => {
-  // The apps run in process groups of their own, which only the launcher
-  // knows: a test that failed early leaves it to stop them.
-  for (const child of started.splice(0)) {
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
-      child.kill("SIGTERM");
-      await Promise.race([exited, sleep(15_000)]);
-    }
-    killGroup(child.pid);
-  }
-  for (const pid of pids.splice(0)) killGroup(pid);
-  await rm(base, { recursive: true, force: true });
-}, 20_000);
-
-function killGroup(pid: number | undefined) {
-  try {
-    if (pid) process.kill(-pid, "SIGKILL");
-  } catch {}
-}
-
-function running(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
+afterEach(() => vi.unstubAllEnvs());
 
 /** A project whose config is `config`, a JavaScript object literal, brought up. */
-async function project(config: string, files: Record<string, string> = {}) {
-  await writeFile(
-    join(base, "devenv.config.js"),
-    `export default { name: "probe", compose: { files: ["compose.yml"] }, ${config} };`,
-  );
-  for (const [name, content] of Object.entries(files)) await writeFile(join(base, name), content);
-  const up = launch("up");
-  expect(await up.exited, up.output()).toBe(0);
-}
-
-function launch(command: string) {
-  const child = spawn(
-    process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      `import { main } from ${JSON.stringify(cli)};
-main([${JSON.stringify(command)}]).catch((error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});`,
-    ],
-    {
-      cwd: base,
-      env: {
-        ...process.env,
-        PATH: `${base}:${process.env.PATH}`,
-        XDG_STATE_HOME: join(base, "state"),
-      },
-      // Its own group, so the test can clean up whatever is left.
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  started.push(child);
-  let output = "";
-  child.stdout.on("data", (chunk) => (output += chunk));
-  child.stderr.on("data", (chunk) => (output += chunk));
-  const exited = new Promise<number | null>((resolveExit) =>
-    child.once("exit", (code) => resolveExit(code)),
-  );
-  return {
-    child,
-    exited,
-    output: () => output,
-    async until(text: string, timeout = 10_000) {
-      const end = Date.now() + timeout;
-      while (!output.includes(text)) {
-        if (Date.now() > end) throw new Error(`No "${text}" in:\n${output}`);
-        await sleep(50);
-      }
-    },
-  };
-}
-
-async function json(path: string, timeout = 10_000): Promise<Record<string, number>> {
-  const end = Date.now() + timeout;
-  for (;;) {
-    try {
-      return JSON.parse(await readFile(path, "utf8"));
-    } catch (error) {
-      if (Date.now() > end) throw error;
-      await sleep(50);
-    }
-  }
+async function project(config: string, files: Record<string, string> = {}, compose = "") {
+  await configure(`compose: { files: ["compose.yml"], ${compose} }, ${config}`, files);
+  await devenv(["up"]);
 }
 
 // Like a build-then-serve tool: a helper in a process group of its own
@@ -148,7 +54,7 @@ test("an app's group keeps the whole grace period after its shell exits, with on
     "server.mjs": cleaningServer,
   });
   const run = launch("start");
-  const { helper } = await json(join(base, "pids.json"));
+  const { helper } = await json(join(root, "pids.json"));
   pids.push(helper!);
   const signaled = Date.now();
   run.child.kill("SIGTERM");
@@ -158,7 +64,7 @@ test("an app's group keeps the whole grace period after its shell exits, with on
   expect(running(helper!)).toBe(false);
   // SIGINT whatever stopped the launcher, as package script runners report
   // an app that SIGTERM ended as a failure.
-  expect(await json(join(base, "signals.json"))).toEqual({ signals: 1 });
+  expect(await json(join(root, "signals.json"))).toEqual({ signals: 1 });
   expect(run.output().trimEnd().split("\n").at(-1)).toBe("Stopped (SIGTERM): api");
 }, 20_000);
 
@@ -170,7 +76,7 @@ writeFileSync("pids.json", JSON.stringify({ server: process.pid }));
 setInterval(() => {}, 1000);`,
   });
   const run = launch("start");
-  const { server } = await json(join(base, "pids.json"));
+  const { server } = await json(join(root, "pids.json"));
   const signaled = Date.now();
   run.child.kill("SIGTERM");
 
@@ -186,7 +92,7 @@ writeFileSync("pids.json", JSON.stringify({ server: process.pid }));
 setInterval(() => {}, 1000);`,
   });
   const run = launch("start");
-  const { server } = await json(join(base, "pids.json"));
+  const { server } = await json(join(root, "pids.json"));
   pids.push(server!);
   run.child.kill("SIGQUIT");
 
@@ -265,5 +171,80 @@ test("a readiness check on a port the app lacks fails before anything starts", a
   const run = launch("start");
   expect(await run.exited).toBe(1);
   expect(run.output()).toContain("`api`'s readiness check: `api` has no port `c`; it has: a, b");
-  await expect(readFile(join(base, "ran"))).rejects.toThrow();
+  await expect(readFile(join(root, "ran"))).rejects.toThrow();
+});
+
+test("a readiness path that is no URL path fails before anything starts", async () => {
+  await project(
+    `apps: { api: { command: "touch ran", ready: { path: "/a b" } }, web: { command: "touch ran" } }`,
+  );
+  expect(await devenv(["start"], 1)).toContain(
+    '`api`\'s `ready.path` must be percent-encoded, as in a URL: "/a b"',
+  );
+  await expect(readFile(join(root, "ran"))).rejects.toThrow();
+});
+
+test("an app whose program is missing is never reported as started", async () => {
+  await project(`apps: { api: { command: ["devenv-no-such-program"] } }`);
+  const output = await devenv(["start"], 1);
+  expect(output).toContain("api failed to start: spawn devenv-no-such-program ENOENT");
+  expect(output).not.toMatch(/Started|http:/);
+});
+
+test("start refuses to run where `ps` could not find it again", async () => {
+  await project(`apps: { api: { command: "touch ran" } }`);
+  await replacePs(busyBoxPs);
+  expect(await devenv(["start"], 1)).toMatch(/`ps` cannot tell .*unrecognized option/);
+  await expect(readFile(join(root, "ran"))).rejects.toThrow();
+});
+
+test("start does not record itself while another start is doing so", async () => {
+  await project(`apps: { api: { command: "sleep 60" } }`);
+  vi.stubEnv("XDG_STATE_HOME", join(base, "state"));
+  // This process stands for the other `start`, stopped halfway.
+  const started = (await processStart(process.pid))!;
+  const claim = await claimStart(state().project, { pid: process.pid, started });
+  await replacePs('echo "$*" >> "$here/ps.log"; PATH=${PATH#*:}; exec ps "$@"');
+  const run = launch("start");
+  // Looked at a second time only after stepping back for it.
+  const looks = () => logged("ps.log").filter((call) => call.endsWith(`-p ${process.pid}`));
+  await expect.poll(() => looks().length, { timeout: 10_000 }).toBeGreaterThan(1);
+  expect(state().launcher).toBeUndefined();
+  await claim.remove();
+  await run.until("Started");
+  expect(state().launcher?.pid).toBe(run.child.pid);
+});
+
+test("where `ps` is forbidden a running start is used as recorded, but not stopped", async () => {
+  await hookDocker(publishing(await listen()));
+  await project(
+    `apps: { web: { command: "sleep 60" } }, env: ({ url }) => ({ URL: url("web") })`,
+    {},
+    "serve: { storage: [9000] }",
+  );
+  const run = launch("start", "--tailscale");
+  await run.until("storage: https://");
+  const before = state();
+  const url = `https://test.ts.net:${before.apps.web!.ports.http}`;
+  // Not looked at either, or this would have it moved.
+  await listen(before.apps.web!.ports.http);
+
+  await replacePs("echo 'ps: Operation not permitted' >&2; exit 1");
+  expect(await devenv(["run", "--", "printenv", "URL"])).toContain(`${url}\n`);
+  const status = await devenv(["status"]);
+  expect(status).toContain(`was recorded running the apps (pid ${run.child.pid}, unverified)`);
+  expect(status).toContain(`web: ${url}`);
+  await devenv(["up"]);
+  expect(state()).toEqual(before);
+
+  // What would signal it needs to know that it is still the one recorded.
+  for (const command of ["start", "stop", "down", "reset"])
+    expect(await devenv([command], 1)).toContain("Allow this command to run `ps`");
+  await hookDocker(publishing(await listen()));
+  expect(await devenv(["up"], 1)).toContain("and it could not be stopped");
+  expect(run.child.exitCode).toBeNull();
+
+  await rm(join(base, "ps"));
+  await devenv(["stop"]);
+  expect(await run.exited).toBe(0);
 });

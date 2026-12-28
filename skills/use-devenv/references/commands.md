@@ -11,6 +11,16 @@ This needs git 2.36 or newer.
 
 `list`, `prune`, `setup` and `tailnet` need no project.
 
+The launcher uses `ps` to track running processes. It works with the `ps` of
+macOS and of procps on Linux, but not with BusyBox's, and `start` refuses to
+run without a working one. In Alpine images, install it with `apk add procps`.
+
+A sandbox may forbid `ps`. When a `start` is recorded, `run`, `status` and `up`
+then use its URLs and ports, and warn that it is unverified. `stop`, `down`,
+`reset` and `prune` refuse to act on it, because they could signal the wrong
+process. `start` always needs `ps`. `up` also fails if it would have to stop a
+`start --tailscale`. Run these outside the sandbox.
+
 | Command                             | What it does                                                                         |
 | ----------------------------------- | ------------------------------------------------------------------------------------ |
 | `devenv up`                         | Starts the services, runs `compose.init`, assigns the app ports, runs `setup`.       |
@@ -56,9 +66,13 @@ warns which project may still have containers or volumes to remove.
 
 `up` does these in order, stops at the first that fails, and returns:
 
-1. Starts any Compose services and waits until each is healthy.
+1. Starts any Compose services and waits until each is healthy. Containers of
+   services that were deleted or renamed in the Compose files are removed
+   first, with their anonymous volumes. Named volumes are kept.
 2. Runs any `compose.init` services, each to its end.
-3. Assigns a port to every app port, keeping those the stack already has.
+3. Assigns a port to every app port. While `start` runs, its ports are kept.
+   Otherwise the stack gets the ports it had before, except any that another
+   process has taken since.
 4. Runs the `setup` commands, with the local URLs: `url()` and
    `service(name).url(target)` return `http://localhost:<port>` even while a
    `start --tailscale` serves the stack.
@@ -72,10 +86,16 @@ Docker may not have started the containers again. Running it while `start`
 runs keeps the apps' ports and URLs. A failed setup step leaves the stack up,
 so `run` can be used to look into it, and `up` runs every step again.
 
+A failed service or init job does not take down a stack that was already up.
+`run` and a running `start` keep working with the services that are left.
+Ctrl-C or SIGTERM stops the current step, waits for it to end, and exits 1.
+
 One case stops a running `start`: it was started with `--tailscale`, and
-`up` recreated a service whose port it serves (`compose.serve`), which
-Docker then publishes on another port. `up` warns, stops that `start` as
-`devenv stop` would, and goes on; run `start --tailscale` again afterwards.
+`up` recreated or removed a service whose port it serves. Docker then
+publishes that service on another port, or not at all. `up` warns, stops that
+`start` as `devenv stop` would, and goes on. Run `start --tailscale` again
+afterwards. What counts is the `compose.serve` that `start` began with, and
+this happens even when `up` itself fails later.
 
 ## How a stack starts
 
@@ -100,10 +120,14 @@ While it waits, it prints `Waiting for <apps> to be ready` and no URLs. An
 app without a check is only known to have started: it may still be building
 or compiling. Wait for its own "listening" line, or poll its URL.
 
-An app with a check fails the start when it exits before it is ready, or is
-not ready within its timeout. Either stops the stack with a message naming
-the app; the exit status is the app's (1 if that was 0), or 1 after a
-timeout.
+In a stack without apps, `start --tailscale` serves the ports in
+`compose.serve` until it is stopped. Without `--tailscale` it has nothing to
+do and ends at once.
+
+An app fails the start when its program is missing. An app with a check also
+fails it by exiting before it is ready, or by not being ready within its
+timeout. Each of these stops the stack with a message naming the app. The exit
+status is the app's (1 if that was 0), or 1 after a timeout.
 
 An app that builds and then serves, such as a production preview, stays one
 command: it builds with the app's environment, so URLs baked into the build
@@ -172,6 +196,11 @@ once it serves.
   URLs are the stack's at the time: tailnet origins while a
   `start --tailscale` runs, local ones otherwise.
 - It does not get an app's own `env` (its port, say); that belongs to `start`.
+- At a terminal, Ctrl-C reaches the command directly. When neither input,
+  output nor errors are a terminal, a stop signal sent to `devenv run` goes to
+  everything the command started, including its background jobs. Whatever is
+  left 5 seconds after the command itself has ended is killed.
+- Background jobs of a command that ends on its own are left running.
 - The exit status is the command's.
 
 ## `test`
@@ -187,7 +216,10 @@ once it serves.
   running, is cleaned up by the next `devenv test` in the same worktree, by
   `reset`, or, once the checkout is gone, by `prune` if the checkout had a
   dev stack.
-- The exit status is the test command's, or 130 after Ctrl-C.
+- The exit status is the test command's, or 130 after Ctrl-C. Ctrl-C while the
+  stack is being removed also gives 130, and the removal still finishes.
+- A service's `pre_stop` hook runs before the stack is removed. If it fails,
+  the stack is still removed and the run fails.
 
 ## `list` and `prune`
 
@@ -196,11 +228,27 @@ once it serves.
 - A stack is orphaned once its checkout no longer exists, typically a
   worktree deleted without `devenv reset`. Its containers, volumes and built
   images are still in Docker.
+- When Docker does not answer for a stack, `list` shows it as `unknown`, says
+  why, still shows the others and exits 1.
 - `prune` lists the orphans and asks before removing their containers,
-  volumes, network, built images and state. Without a terminal it refuses unless given
+  volumes, network, built images and state. It stops any `start` that
+  still runs for one of them first. Without a terminal it refuses unless given
   `--yes`.
+- If an orphan cannot be removed, `prune` reports it, goes on with the rest and
+  exits 1. Its state is kept, so `prune` can be run again.
+- `list` and `prune` ask the Docker that a stack's own `compose.env` names, with
+  `DOCKER_HOST` or `DOCKER_CONTEXT` for example.
+- `reset` and `prune` look for killed test runs on every Docker that
+  `compose.env` or `test.compose.env` named when `up` or `test` ran since the
+  last `reset`. If one of them does not answer, they fail and keep the state,
+  so they can be run again.
+- Two cases are not recorded. A Docker chosen only by the shell or the root
+  `.env` has to be chosen again for `reset` and `prune`. A checkout where `up`
+  has never run has no state, so run `reset` before deleting it if a test run
+  was killed there.
 - A checkout that was moved, or is on a disk not mounted now, is reported as
-  orphaned too. Show the user the list; do not pass `--yes` on your own.
+  orphaned too. A checkout in a directory this user cannot read is not. Show
+  the user the list; do not pass `--yes` on your own.
 
 ## State
 
@@ -212,3 +260,10 @@ once it serves.
 - Compose projects are named `<name>-local-<id>` and
   `<name>-test-<id>-<pid>-<run>`, where `<id>` is derived from the checkout's
   path. Moving or copying a checkout therefore starts a new, empty stack.
+- Changing `name` in the config also starts a new, empty stack. Run `reset`
+  first, because under the new name `reset` does not find the old stack. `list`
+  still shows it, and `prune` can remove it once the checkout is gone.
+- `down` and `reset` stop the services with the Compose files, so that
+  `pre_stop` hooks run, and then remove the stack by its project name. If a hook
+  fails, they stop there and keep everything. If the files are missing or
+  broken, the stack is removed without the hooks.

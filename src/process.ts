@@ -186,23 +186,44 @@ export async function reapGroup(pid: number | undefined, grace = 5_000): Promise
 }
 
 /**
- * When process `pid` started, as `ps` tells it: with a PID, it tells one
- * process from a later one given the same PID. Undefined once the process has
- * ended, a zombie included, or when `ps` cannot tell.
+ * What `ps` prints of process `pid` for `args`, or nothing once it has ended.
+ * Throws when `ps` cannot tell: taken for an ended process, a running one
+ * would be started again, left behind, or have its stack removed.
  */
-export async function processStart(pid: number): Promise<string | undefined> {
+export async function inspectProcess(pid: number, args: string[]): Promise<string | undefined> {
+  let failure: string;
   try {
-    const { code, stdout } = await run(["ps", "-o", "stat=", "-o", "lstart=", "-p", String(pid)], {
-      // The same text for the same start whoever asks, whatever their locale.
+    const { code, signal, stdout, stderr } = await run(["ps", ...args, "-p", String(pid)], {
+      // The same text for the same process whoever asks, whatever their locale.
       env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
       capture: true,
       reject: false,
     });
-    const [, stat, started] = /^\s*(\S+)\s+(.+?)\s*$/.exec(stdout) ?? [];
-    return code === 0 && stat && !stat.startsWith("Z") ? started : undefined;
-  } catch {
-    return undefined;
+    if (code === 0 && stdout.trim()) return stdout.trim();
+    // How it answers for a PID no process has; an option it does not know
+    // fails with a message.
+    if (code === 1 && !signal && !stdout.trim() && !stderr.trim()) return undefined;
+    failure = lines(stderr)[0] ?? `it ended with ${signal ?? `exit code ${code}`}`;
+  } catch (error) {
+    failure = (error as Error).message;
   }
+  const remedy = /not permitted|denied|EACCES|EPERM/i.test(failure)
+    ? "Allow this command to run `ps`, which a sandbox may forbid."
+    : process.platform === "linux"
+      ? "devenv needs the `ps` of procps, not BusyBox's. Install the `procps` package."
+      : "devenv needs the `ps` that comes with the system.";
+  throw new Error(`\`ps\` cannot tell whether process ${pid} is running (${failure}). ${remedy}`);
+}
+
+/**
+ * When process `pid` started, as `ps` tells it: with a PID, it tells one
+ * process from a later one given the same PID. Undefined once the process has
+ * ended, a zombie included; throws when `ps` cannot tell.
+ */
+export async function processStart(pid: number): Promise<string | undefined> {
+  const found = await inspectProcess(pid, ["-o", "stat=", "-o", "lstart="]);
+  const [, stat, started] = /^(\S+)\s+(.+)$/.exec(found ?? "") ?? [];
+  return stat?.startsWith("Z") ? undefined : started;
 }
 
 /** The shell's exit status for a child's exit. */

@@ -61,6 +61,7 @@ test("an app's env cannot read a port the app does not have", () => {
   const ports = appPorts("web", { http: 4200 });
   expect(ports.http).toBe(4200);
   expect(() => ports.https).toThrow("`web` has no port `https`; it has: http");
+  expect(JSON.stringify(ports)).toBe('{"http":4200}');
 });
 
 test("the environment is layered over this process's, and can unset", () => {

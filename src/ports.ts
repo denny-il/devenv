@@ -51,19 +51,23 @@ export interface AppReservations {
 }
 
 /**
- * Holds a port for every port of every app: the earlier run's again while
- * they are free, so its URLs (open tabs, a phone's bookmarks) survive a
- * restart.
+ * Reserves the previous ports while they are free, so URLs survive a restart.
+ * During a live `start`, `up` leaves assigned ports alone. Even probing one
+ * could block an app that is still building from binding it.
  */
 export async function reserveAppPorts(
   apps: Record<string, AppConfig>,
   earlier?: State["apps"],
+  { running = false } = {},
 ): Promise<AppReservations> {
   const wanted = Object.entries(apps).flatMap(([app, { ports }]) =>
     Object.keys(ports ?? defaultPorts).map((name) => ({ app, name })),
   );
   const settled = await Promise.allSettled(
-    wanted.map(({ app, name }) => reservePort(earlier?.[app]?.ports[name])),
+    wanted.map(({ app, name }) => {
+      const port = earlier?.[app]?.ports[name];
+      return running && port !== undefined ? port : reservePort(port);
+    }),
   );
   const held = new Map<string, Reservation[]>();
   const reserved: State["apps"] = {};
@@ -74,8 +78,15 @@ export async function reserveAppPorts(
       failure ??= result.reason;
       continue;
     }
-    held.set(app, [...(held.get(app) ?? []), result.value]);
-    (reserved[app] ??= { ports: {} }).ports[name] = result.value.port;
+    const { value } = result;
+    const { ports } = (reserved[app] ??= { ports: {} });
+    if (typeof value === "number") ports[name] = value;
+    else {
+      const reservations = held.get(app) ?? [];
+      reservations.push(value);
+      held.set(app, reservations);
+      ports[name] = value.port;
+    }
   }
 
   const release = async (app: string) => {

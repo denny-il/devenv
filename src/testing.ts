@@ -2,13 +2,15 @@ import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   type ComposeTarget,
+  type DockerClient,
   composeProjects,
   ensureDocker,
+  rememberTestConnection,
   removeProject,
   startServices,
-  takeDown,
+  stopServices,
 } from "./compose.ts";
-import type { Command, Config } from "./config.ts";
+import { type Command, type Config, checkPortNames } from "./config.ts";
 import { createContext, createEnvironment, stringValues } from "./context.ts";
 import {
   abandonedTestProjects,
@@ -20,6 +22,7 @@ import { reserveAppPorts } from "./ports.ts";
 import {
   exitStatus,
   exited,
+  inspectProcess,
   onStopSignal,
   reapGroup,
   run,
@@ -28,7 +31,7 @@ import {
   spawnCommand,
 } from "./process.ts";
 import type { Project } from "./project.ts";
-import { readState, writeState } from "./state.ts";
+import { type State, readState, writeState } from "./state.ts";
 
 /** How long interrupted tests have to end before they are killed. */
 const interruptGrace = 15_000;
@@ -40,6 +43,11 @@ export function testComposeEnv(config: Config): Record<string, string> {
   return { ...stringValues(config.compose?.env), ...stringValues(config.test?.compose?.env) };
 }
 
+/** Use the test connection for both startup and later cleanup by `reset`. */
+export function testDocker({ root, config }: Project, vars = testComposeEnv(config)): DockerClient {
+  return { root, env: { ...process.env, ...vars } };
+}
+
 /** Whether a process's command line is this launcher running `test`. */
 export function isTestLauncher(commandLine: string): boolean {
   return /devenv(\.js)? test(\s|$)/.test(commandLine);
@@ -48,24 +56,22 @@ export function isTestLauncher(commandLine: string): boolean {
 /**
  * The PIDs that may still belong to a `devenv test` launcher. A killed
  * launcher's PID may since belong to anything else, after a reboot too; this
- * launcher's own PID can only name a stack left by an earlier one. A probe
- * that fails, interrupted for one, counts the PID as running: a stack left
- * for the next run costs less than a live run's stack removed.
+ * launcher's own PID can only name a stack left by an earlier one. One that
+ * `ps` cannot tell of counts as running: a stack left for the next run costs
+ * less than a live run's stack removed.
  */
 async function runningTestLaunchers(pids: number[]): Promise<Set<number>> {
   const running = new Set<number>();
   for (const pid of new Set(pids)) {
     if (pid === process.pid) continue;
-    // Unlimited width: procps truncates to $COLUMNS even into a pipe.
-    const result = await run(["ps", "-ww", "-o", "command=", "-p", String(pid)], {
-      capture: true,
-      reject: false,
-    });
-    const gone =
-      !result.signal &&
-      ((result.code === 1 && !result.stdout.trim()) ||
-        (result.code === 0 && !isTestLauncher(result.stdout)));
-    if (!gone) running.add(pid);
+    try {
+      // Unlimited width: procps truncates to $COLUMNS even into a pipe.
+      const commandLine = await inspectProcess(pid, ["-ww", "-o", "command="]);
+      if (commandLine !== undefined && isTestLauncher(commandLine)) running.add(pid);
+    } catch (error) {
+      console.warn(`Kept the test stack of process ${pid}: ${(error as Error).message}`);
+      running.add(pid);
+    }
   }
   return running;
 }
@@ -75,14 +81,17 @@ async function runningTestLaunchers(pids: number[]): Promise<Set<number>> {
  * never reached their teardown, or what is left of one, such as an image. A
  * run still going keeps its stack. By name alone: the Compose files may have
  * changed since, and removing these must not wait on them being right.
+ * `projects` are the Compose projects to look through, all of them unless
+ * the caller has listed them already.
  */
 export async function removeAbandonedTestStacks(
-  cwd: string,
+  client: Pick<DockerClient, "root" | "env">,
   prefix: string,
-  options: { signal?: AbortSignal; detached?: boolean } = {},
+  options: { signal?: AbortSignal; detached?: boolean; projects?: string[] } = {},
 ): Promise<void> {
   const { signal, detached = false } = options;
-  const projects = await composeProjects(cwd);
+  const { root, env } = client;
+  const projects = options.projects ?? (await composeProjects({ root, env }));
   const running = await runningTestLaunchers(
     projects.flatMap((stack) =>
       stack.startsWith(prefix) ? (testProjectLauncher(stack, prefix) ?? []) : [],
@@ -91,7 +100,7 @@ export async function removeAbandonedTestStacks(
   for (const leftover of abandonedTestProjects(projects, prefix, (pid) => running.has(pid))) {
     signal?.throwIfAborted();
     console.log(`Removing leftover test stack ${leftover}`);
-    await removeProject(leftover, { detached });
+    await removeProject({ root, env, project: leftover }, { detached });
   }
 }
 
@@ -119,30 +128,30 @@ export function testCommand(
 export async function test(project: Project, args: string[]): Promise<void> {
   const { root, config } = project;
   if (!config.test) throw new Error("The config has no `test` section to run tests with");
+  checkPortNames(config.apps);
   const { setup = [], command, env } = config.test;
   const prefix = testProjectPrefix(config.name, root);
   const name = createTestProjectName(prefix, process.pid, randomBytes(3).toString("hex"));
   const composeEnv = testComposeEnv(config);
   const controller = new AbortController();
   const target: ComposeTarget = {
-    root,
+    ...testDocker(project, composeEnv),
     project: name,
     files: [...(config.compose?.files ?? []), ...(config.compose?.test ?? [])],
-    env: { ...process.env, ...composeEnv },
   };
   if (target.files.length) {
-    await ensureDocker(root);
+    await ensureDocker(target);
     const earlier = await readState(project.name).catch(() => null);
-    if (earlier?.hostOnly) {
-      // A killed test can leave Docker resources even when dev has none.
-      // Remember that before creating any, so reset/prune still find them
-      // after the test files or the checkout have gone.
-      const { hostOnly: _previousMode, ...state } = earlier;
-      await writeState({
-        ...state,
-        devHostOnly: true,
-        composeEnv: stringValues(config.compose?.env),
-      });
+    if (earlier) {
+      // A killed test can leave Docker resources even when dev has none, or
+      // has them on another Docker. Remember that before creating any, so
+      // reset/prune still find them after the config or the checkout has gone.
+      const { hostOnly, ...rest } = earlier;
+      const state: State = hostOnly
+        ? { ...rest, devHostOnly: true, composeEnv: stringValues(config.compose?.env) }
+        : earlier;
+      const recorded = rememberTestConnection(state, composeEnv);
+      if (recorded !== earlier) await writeState(recorded);
     }
   }
 
@@ -173,7 +182,10 @@ export async function test(project: Project, args: string[]): Promise<void> {
     // Teardown, here and of this run's stack, runs in its own process
     // group, so a second Ctrl-C at the terminal cannot cut it short.
     if (target.files.length)
-      await removeAbandonedTestStacks(root, prefix, { signal: controller.signal, detached: true });
+      await removeAbandonedTestStacks(target, prefix, {
+        signal: controller.signal,
+        detached: true,
+      });
 
     console.log(`Test stack: ${name}`);
     const services = target.files.length
@@ -208,19 +220,24 @@ export async function test(project: Project, args: string[]): Promise<void> {
     else await reapGroup(child.pid);
     // A signal during the teardown has nothing left to stop.
     tests = undefined;
-    result = exitStatus(interrupted ? { code: null, signal: interrupted } : exit);
+    result = exitStatus(exit);
   } catch (error) {
-    if (interrupted) result = exitStatus({ code: null, signal: interrupted });
-    else console.error((error as Error).message);
+    if (!interrupted) console.error((error as Error).message);
   } finally {
     clearTimeout(escalation);
-    try {
-      if (target.files.length) await takeDown(target, { detached: true });
-    } catch (error) {
-      console.error((error as Error).message);
-      if (result === 0) result = 1;
-    }
+    // Removed even when a service's `pre_stop` hook fails, which fails the
+    // run: nothing of it is there to be kept.
+    if (target.files.length)
+      for (const teardown of [stopServices, removeProject])
+        try {
+          await teardown(target, { detached: true });
+        } catch (error) {
+          console.error((error as Error).message);
+          if (result === 0) result = 1;
+        }
     release();
   }
+  // During the teardown too, which it does not cut short.
+  if (interrupted) result = exitStatus({ code: null, signal: interrupted });
   process.exitCode = result;
 }

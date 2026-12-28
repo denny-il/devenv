@@ -778,14 +778,25 @@ test("up keeps the app ports a start recorded while up was waiting for Docker", 
   rmSync(resolve(home, "docker.log"));
   env.DOCKER_HOLD = resolve(home, "docker.answers");
   const up = start("up");
-  await expect.poll(() => existsSync(resolve(home, "docker.log"))).toBe(true);
-  // As a `start` does that finds the port it had taken.
-  const moved = { ...before.apps, web: { ports: { http: before.apps.web!.ports.http! + 1 } } };
-  writeFileSync(statePath(), JSON.stringify({ ...before, apps: moved }));
   const closed = once(up.child, "close");
-  writeFileSync(env.DOCKER_HOLD, "");
-  expect((await closed)[0], up.output()).toBe(0);
-  expect(state().apps).toEqual(moved);
+  await expect.poll(() => existsSync(resolve(home, "docker.log"))).toBe(true);
+
+  // Force a real start to move its port while up is still waiting on the daemon.
+  const taken = await reservePort(before.apps.web!.ports.http);
+  try {
+    const dev = start("start");
+    await ready();
+    const running = state();
+    expect(running.apps.web!.ports.http).not.toBe(before.apps.web!.ports.http);
+    expect(running.launcher?.pid).toBe(dev.child.pid);
+
+    writeFileSync(env.DOCKER_HOLD, "");
+    expect((await closed)[0], up.output()).toBe(0);
+    expect(state().apps).toEqual(running.apps);
+    expect(state().launcher?.pid).toBe(dev.child.pid);
+  } finally {
+    await taken.release();
+  }
 });
 
 test("Docker is asked from the project root, wherever in the project the command runs", async () => {
